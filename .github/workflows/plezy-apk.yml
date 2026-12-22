@@ -1,0 +1,90 @@
+name: Sync Plezy armeabi-v7a APK
+
+on:
+  schedule:
+    - cron: "*/30 * * * *" # Every 30 minutes
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Sync releases and pre-releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_REPO="edde746/plezy"
+          ASSET_NAME="plezy-android-armeabi-v7a.tar.gz"
+          WORK_DIR="$(mktemp -d)"
+
+          # Fetch up to 30 recent releases & pre-releases from upstream
+          gh api --paginate "repos/${UPSTREAM_REPO}/releases?per_page=30" \
+            | jq -c '.[] | select(.draft == false)' > "${WORK_DIR}/releases.jsonl"
+
+          # Collect existing release tags in this repo so we skip already-synced versions
+          gh release list --limit 1000 --json tagName --jq '.[].tagName' \
+            | sort -u > "${WORK_DIR}/existing_tags.txt"
+
+          while IFS= read -r rel; do
+            tag="$(jq -r '.tag_name' <<<"$rel")"
+            name="$(jq -r '.name // .tag_name' <<<"$rel")"
+            prerelease="$(jq -r '.prerelease' <<<"$rel")"
+            body="$(jq -r '.body // ""' <<<"$rel")"
+
+            if grep -Fxq "$tag" "${WORK_DIR}/existing_tags.txt"; then
+              echo "Skipping ${tag} (already exists)"
+              continue
+            fi
+
+            asset_url="$(jq -r --arg name "$ASSET_NAME" \
+              '.assets[] | select(.name == $name) | .browser_download_url' <<<"$rel" | head -n1)"
+
+            if [[ -z "$asset_url" || "$asset_url" == "null" ]]; then
+              echo "Skipping ${tag} (no ${ASSET_NAME} asset)"
+              continue
+            fi
+
+            echo "Processing ${tag} (prerelease=${prerelease})..."
+            rel_dir="${WORK_DIR}/rel_${RANDOM}_$$"
+            mkdir -p "$rel_dir"
+
+            curl -fsSL -H "Accept: application/octet-stream" "$asset_url" -o "${rel_dir}/${ASSET_NAME}"
+            tar -xzf "${rel_dir}/${ASSET_NAME}" -C "$rel_dir"
+
+            apk_path="$(find "$rel_dir" -type f -name '*.apk' | head -n1)"
+            if [[ -z "$apk_path" ]]; then
+              echo "Warning: no .apk found inside ${ASSET_NAME} for ${tag}, skipping."
+              continue
+            fi
+
+            # Normalize output filename so every release has a predictable APK name
+            out_apk="${rel_dir}/plezy-${tag}-armeabi-v7a.apk"
+            cp "$apk_path" "$out_apk"
+
+            notes=$(cat <<EOF
+          Extracted \`$(basename "$apk_path")\` from \`${ASSET_NAME}\` in [edde746/plezy@${tag}](https://github.com/${UPSTREAM_REPO}/releases/tag/${tag}).
+
+          ${body}
+          EOF
+          )
+
+            create_args=(
+              release create "$tag" "$out_apk"
+              --title "$name"
+              --notes "$notes"
+            )
+            if [[ "$prerelease" == "true" ]]; then
+              create_args+=(--prerelease)
+            fi
+
+            gh "${create_args[@]}"
+            echo "$tag" >> "${WORK_DIR}/existing_tags.txt"
+          done < "${WORK_DIR}/releases.jsonl"
