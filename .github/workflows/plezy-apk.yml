@@ -23,10 +23,18 @@ jobs:
 
           UPSTREAM_REPO="edde746/plezy"
           ASSET_NAME="plezy-android-armeabi-v7a.tar.gz"
+          MIN_TAG="2.26.0"
           WORK_DIR="$(mktemp -d)"
 
-          # Fetch up to 30 recent releases & pre-releases from upstream
-          gh api --paginate "repos/${UPSTREAM_REPO}/releases?per_page=30" \
+          version_gte() {
+            local a="${1#v}" b="${2#v}"
+            # Strip prerelease/build metadata for numeric comparison so e.g. 2.27.0-beta.1 >= 2.26.0
+            local a_core="${a%%[-+]*}" b_core="${b%%[-+]*}"
+            [[ "$(printf '%s\n%s\n' "$b_core" "$a_core" | sort -V | head -n1)" == "$b_core" ]]
+          }
+
+          # Fetch recent releases & pre-releases from upstream (no --paginate to avoid full history scans)
+          gh api "repos/${UPSTREAM_REPO}/releases?per_page=30" \
             | jq -c '.[] | select(.draft == false)' > "${WORK_DIR}/releases.jsonl"
 
           # Collect existing release tags in this repo so we skip already-synced versions
@@ -41,6 +49,11 @@ jobs:
 
             if grep -Fxq "$tag" "${WORK_DIR}/existing_tags.txt"; then
               echo "Skipping ${tag} (already exists)"
+              continue
+            fi
+
+            if [[ -n "$MIN_TAG" ]] && ! version_gte "$tag" "$MIN_TAG"; then
+              echo "Skipping ${tag} (older than ${MIN_TAG})"
               continue
             fi
 
